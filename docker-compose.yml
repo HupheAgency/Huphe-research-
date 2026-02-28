@@ -1,0 +1,184 @@
+version: "3.9"
+
+# ============================================================
+# Local-First Research & Document Generator
+# Advertising Agency — Internal Tool
+# ============================================================
+#
+# Network topology (security):
+#   - local_net:    internal-only (no internet egress)
+#   - research_net: internet-capable, ISOLATED from local_net
+#   - db_net:       database tier, only accessible by api + ingest_worker
+#
+# The research_worker NEVER touches db_net (no access to raw sources).
+# The ingest_worker and api run on local_net ONLY.
+# ============================================================
+
+networks:
+  local_net:
+    driver: bridge
+    internal: true          # No internet egress
+  research_net:
+    driver: bridge
+    internal: false         # Internet allowed for web research
+  db_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  file_store:
+  qdrant_data:
+
+services:
+  # ----------------------------------------------------------
+  # PostgreSQL + pgvector  (metadata, full-text, vector index)
+  # ----------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-researchdb}
+      POSTGRES_USER: ${POSTGRES_USER:-appuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    networks:
+      - db_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-appuser}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------
+  # Redis  (Celery broker + result backend)
+  # ----------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD} --save 60 1 --loglevel warning
+    env_file: .env
+    volumes:
+      - redis_data:/data
+    networks:
+      - local_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------
+  # Qdrant  (vector database, high-performance ANN search)
+  # ----------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.9.1
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - db_net
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------
+  # API Backend  (FastAPI — local_net only, no internet)
+  # ----------------------------------------------------------
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MODE: local
+      ALLOW_EGRESS: "false"
+    volumes:
+      - file_store:/app/file_store
+    ports:
+      - "8000:8000"
+    networks:
+      - local_net
+      - db_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------
+  # Ingest Worker  (Celery — local_net only, no internet)
+  # ----------------------------------------------------------
+  ingest_worker:
+    build:
+      context: ./workers/ingest_worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      ALLOW_EGRESS: "false"
+    volumes:
+      - file_store:/app/file_store
+    networks:
+      - local_net
+      - db_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+
+  # ----------------------------------------------------------
+  # Research Worker  (Celery — research_net, NO db_net access)
+  # Internet allowed, but CANNOT reach local files or Qdrant.
+  # Only receives sanitized/redacted claims via Redis queue.
+  # ----------------------------------------------------------
+  research_worker:
+    build:
+      context: ./workers/research_worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      ALLOW_EGRESS: "true"
+      # Deliberately NO postgres/qdrant connection strings
+      RESEARCH_RESULT_BUCKET: /tmp/research_results
+    networks:
+      - research_net
+      - local_net          # Only for Redis (result storage)
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ----------------------------------------------------------
+  # UI  (Nginx serving React SPA)
+  # ----------------------------------------------------------
+  ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    networks:
+      - local_net
+    depends_on:
+      - api
